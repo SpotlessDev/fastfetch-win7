@@ -333,7 +333,10 @@ bool ffGPUDetectTypeByVendorAndName(FFGPUResult* gpu) {
     if (gpu->vendor.chars == FF_GPU_VENDOR_NAME_NVIDIA) {
         if (ffStrbufStartsWithIgnCaseS(&gpu->name, "GeForce") ||
             ffStrbufStartsWithIgnCaseS(&gpu->name, "Quadro") ||
-            ffStrbufStartsWithIgnCaseS(&gpu->name, "Tesla")) {
+            ffStrbufStartsWithIgnCaseS(&gpu->name, "Tesla") ||
+            ffStrbufStartsWithIgnCaseS(&gpu->name, "NVIDIA GeForce") ||
+            ffStrbufStartsWithIgnCaseS(&gpu->name, "NVIDIA Quadro") ||
+            ffStrbufStartsWithIgnCaseS(&gpu->name, "NVIDIA Tesla")) {
             gpu->type = FF_GPU_TYPE_DISCRETE;
         }
     } else if (gpu->vendor.chars == FF_GPU_VENDOR_NAME_MTHREADS) {

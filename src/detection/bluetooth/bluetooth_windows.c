@@ -125,7 +125,7 @@ static const char* detectBattery(FFlist* devices) {
 // Low Energy stack is a separate walk, in bluetooth_windows.cpp, which folds what it finds into the
 // list this function builds.
 static const char* detectClassic(FFBluetoothOptions* options, FFlist* devices /* FFBluetoothResult */) {
-    FF_LIBRARY_LOAD_MESSAGE(bluetoothapis, "bluetoothapis.dll", 1)
+    FF_LIBRARY_LOAD(bluetoothapis, "Could not load Windows Bluetooth APIs", "bluetoothapis.dll", 1, "bthprops.cpl", 1)
     FF_LIBRARY_LOAD_SYMBOL_MESSAGE(bluetoothapis, BluetoothFindFirstDevice)
     FF_LIBRARY_LOAD_SYMBOL_MESSAGE(bluetoothapis, BluetoothFindNextDevice)
     FF_LIBRARY_LOAD_SYMBOL_MESSAGE(bluetoothapis, BluetoothFindDeviceClose)

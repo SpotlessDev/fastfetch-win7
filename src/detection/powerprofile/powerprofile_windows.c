@@ -52,7 +52,7 @@ const char* ffDetectPowerProfile(FFPowerProfileResult* result) {
     // binding handle in its own data section. Unloading the DLL therefore throws the binding
     // away and the next call pays for endpoint resolution again
     FF_LIBRARY_LOAD(powrprof, "dlopen powrprof failed", "powrprof" FF_LIBRARY_EXTENSION, -1)
-    FF_LIBRARY_LOAD_SYMBOL(powrprof, PowerGetEffectiveOverlayScheme, "dlsym PowerGetEffectiveOverlayScheme failed");
+    FF_LIBRARY_LOAD_SYMBOL_LAZY(powrprof, PowerGetEffectiveOverlayScheme)
 
     // Windows 10 1709+ replaced the user-facing power plan with the power overlay: Settings only
     // offers "Best power efficiency" / "Balanced" / "Best performance", and the plan underneath

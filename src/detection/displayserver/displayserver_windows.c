@@ -16,7 +16,7 @@ static inline void freeArgBuffer(FFArgBuffer* buffer) {
 
 // http://undoc.airesoft.co.uk/user32.dll/IsThreadDesktopComposited.php
 BOOL WINAPI IsThreadDesktopComposited();
-BOOL WINAPI GetDpiForMonitorInternal(HMONITOR hmonitor, MONITOR_DPI_TYPE dpiType, UINT* dpiX, UINT* dpiY);
+typedef BOOL (WINAPI *FFGetDpiForMonitorInternal)(HMONITOR, MONITOR_DPI_TYPE, UINT*, UINT*);
 
 static void detectDisplays(FFDisplayServerResult* ds) {
     DISPLAYCONFIG_PATH_INFO paths[128];
@@ -117,7 +117,8 @@ static void detectDisplays(FFDisplayServerResult* ds) {
             HMONITOR hMonitor = MonitorFromPoint(*(POINT*) &sourceMode->position, MONITOR_DEFAULTTONULL);
             if (hMonitor) {
                 UINT ignored;
-                GetDpiForMonitorInternal(hMonitor, MDT_EFFECTIVE_DPI, &systemDpi, &ignored);
+                FFGetDpiForMonitorInternal fn = (FFGetDpiForMonitorInternal) GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForMonitorInternal");
+                if (fn) fn(hMonitor, MDT_EFFECTIVE_DPI, &systemDpi, &ignored);
             }
 
             if (systemDpi == 0) {

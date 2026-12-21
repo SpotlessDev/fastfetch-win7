@@ -1,3 +1,4 @@
+#include <windows.h>
 extern "C" {
 #include "gpu.h"
 #include "common/library.h"

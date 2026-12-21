@@ -279,7 +279,7 @@ void ffListFeatures(void) {
         "WinRT headers\n"
 #endif
 #if FF_WIN81_COMPAT
-        "Windows 8.1 Compatibility\n"
+        "Legacy Windows Compatibility\n"
 #endif
 #if FF_APPLE_MEMSIZE_USABLE
         "Apple memsize_usable\n"

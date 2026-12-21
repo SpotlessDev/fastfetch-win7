@@ -234,7 +234,14 @@ static void getSystemPageSize(FFPlatformSysinfo* info) {
 }
 
 static void getSystemArchitecture(FFPlatformSysinfo* info) {
-    switch (SharedUserData->NativeProcessorArchitecture) {
+    USHORT architecture = SharedUserData->NativeProcessorArchitecture;
+    if (!ffIsWindows10OrGreater()) {
+        // The modern shared-data field is not valid on Windows 7.
+        SYSTEM_INFO systemInfo;
+        GetNativeSystemInfo(&systemInfo);
+        architecture = systemInfo.wProcessorArchitecture;
+    }
+    switch (architecture) {
         case PROCESSOR_ARCHITECTURE_AMD64:
             ffStrbufSetStatic(&info->architecture, "x86_64");
             break;

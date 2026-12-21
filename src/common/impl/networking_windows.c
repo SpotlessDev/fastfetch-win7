@@ -6,6 +6,7 @@
 #include "common/networking.h"
 #include "common/strutil.h"
 #include "common/debug.h"
+#include "common/windows/overlapped.h"
 
 static LPFN_CONNECTEX ConnectEx;
 
@@ -216,20 +217,23 @@ const char* ffNetworkingRecvHttpResponse(FFNetworkingState* state, FFstrbuf* buf
 
     DWORD transfer;
     uint32_t timeout = state->timeout;
-    if (!GetOverlappedResultEx((HANDLE) state->sockfd, &state->overlapped, &transfer, timeout > 0 ? timeout : INFINITE, FALSE)) {
+    if (!ffGetOverlappedResultEx((HANDLE) state->sockfd, &state->overlapped, &transfer, timeout > 0 ? timeout : INFINITE, FALSE)) {
         DWORD error = GetLastError();
         if (error == WAIT_TIMEOUT) {
             FF_DEBUG("GetOverlappedResultEx timed out");
         } else {
             FF_DEBUG("GetOverlappedResultEx failed: %s", ffDebugWin32Error(error));
         }
-        IO_STATUS_BLOCK cancelIosb = {};
-        if (NT_SUCCESS(NtCancelIoFileEx((HANDLE) state->sockfd, (PIO_STATUS_BLOCK) &state->overlapped, &cancelIosb))) {
-            NtWaitForSingleObject(state->overlapped.hEvent, TRUE, &(LARGE_INTEGER) { .QuadPart = (int64_t) 10 * -10000 });
-        }
+        // A cancellation request is not completion. Keep the event, request
+        // buffer and OVERLAPPED alive until ConnectEx has finished with them.
+        CancelIoEx((HANDLE) state->sockfd, &state->overlapped);
+        GetOverlappedResult((HANDLE) state->sockfd, &state->overlapped, &transfer, TRUE);
         NtClose(state->overlapped.hEvent);
+        state->overlapped.hEvent = nullptr;
         closesocket(state->sockfd);
+        state->sockfd = INVALID_SOCKET;
         ffStrbufDestroy(&state->command);
+        SetLastError(error);
         return "GetOverlappedResultEx() failed or timeout";
     }
     FF_DEBUG("GetOverlappedResultEx succeeded, %u bytes sent", (unsigned) transfer);

@@ -51,8 +51,8 @@ static_assert(sizeof(BTH_LOCAL_RADIO_INFO) == 292, "BTH_LOCAL_RADIO_INFO should 
 #pragma GCC diagnostic ignored "-Wpointer-sign"
 
 const char* ffDetectBluetoothRadio(FFlist* devices /* FFBluetoothRadioResult */) {
-    // Actually bluetoothapis.dll, but it's missing on Windows 7
-    FF_LIBRARY_LOAD_MESSAGE(bluetoothapis, "bluetoothapis.dll", 1)
+    // Windows 7 exports the classic Bluetooth API from bthprops.cpl.
+    FF_LIBRARY_LOAD(bluetoothapis, "Could not load Windows Bluetooth APIs", "bluetoothapis.dll", 1, "bthprops.cpl", 1)
     FF_LIBRARY_LOAD_SYMBOL_MESSAGE(bluetoothapis, BluetoothFindFirstRadio)
     FF_LIBRARY_LOAD_SYMBOL_MESSAGE(bluetoothapis, BluetoothFindNextRadio)
     FF_LIBRARY_LOAD_SYMBOL_MESSAGE(bluetoothapis, BluetoothFindRadioClose)

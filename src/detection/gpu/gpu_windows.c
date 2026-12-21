@@ -19,6 +19,8 @@
     #include <devguid.h>
     #include <devpkey.h>
     #include <pciprop.h>
+    #define COBJMACROS
+    #include <dxgi.h>
 
     #define GUID_DEVCLASS_DISPLAY_STRING L"{4d36e968-e325-11ce-bfc1-08002be10318}" // Found in <devguid.h>
 
@@ -193,7 +195,7 @@ static bool queryDeviceInfoCM(FFGPUResult* gpu, uint64_t luid, D3DKMT_DEVICE_IDS
     }
 
     FF_LIST_FOR_EACH (CacheEntry, entry, deviceIdsCache) {
-        if (luid == entry->luid || entry->pciAddr == gpu->deviceId) {
+        if ((entry->luid != 0 && luid == entry->luid) || (entry->pciAddr != 0 && entry->pciAddr == gpu->deviceId)) {
             FF_DEBUG("Cache hit for adapter LUID: %08llX", luid);
             if (outDeviceIds->VendorID == -1u) {
                 *outDeviceIds = entry->deviceIds;
@@ -269,6 +271,192 @@ static void closeDxgfd(void) {
 }
 #endif
 
+static FFGPUResult* addGpu(FFlist* gpus) {
+    FFGPUResult* gpu = FF_LIST_ADD(FFGPUResult, *gpus);
+    *gpu = (FFGPUResult) {
+        .vendor = ffStrbufCreate(),
+        .name = ffStrbufCreate(),
+        .driver = ffStrbufCreate(),
+        .platformApi = ffStrbufCreate(),
+        .memoryType = ffStrbufCreate(),
+        .index = FF_GPU_INDEX_UNSET,
+        .temperature = FF_GPU_TEMP_UNSET,
+        .coreCount = FF_GPU_CORE_COUNT_UNSET,
+        .coreUsage = FF_GPU_CORE_USAGE_UNSET,
+        .dedicated = { .total = FF_GPU_VMEM_SIZE_UNSET, .used = FF_GPU_VMEM_SIZE_UNSET },
+        .shared = { .total = FF_GPU_VMEM_SIZE_UNSET, .used = FF_GPU_VMEM_SIZE_UNSET },
+        .frequency = FF_GPU_FREQUENCY_UNSET,
+        .type = FF_GPU_TYPE_UNKNOWN,
+        .pcieSpeed = FF_GPU_PCIE_SPEED_UNSET,
+    };
+    return gpu;
+}
+
+static void detectDriverSpecific(const FFGPUOptions* options, FFGPUResult* gpu, uint64_t luid,
+    const D3DKMT_DEVICE_IDS* ids, uint32_t subsystemId, const D3DKMT_ADAPTERADDRESS* address) {
+    if (!options->driverSpecific) { return; }
+    typeof(&ffDetectNvidiaGpuInfo) detectFn;
+    const char* dllName;
+    if (!getDriverSpecificDetectionFn(gpu->vendor.chars, &detectFn, &dllName)) {
+        FF_DEBUG("No driver-specific detection function found for vendor: %s", gpu->vendor.chars);
+        return;
+    }
+    FF_DEBUG("Calling driver-specific detection function for vendor: %s, DLL: %s", gpu->vendor.chars, dllName);
+    [[maybe_unused]] const char* error = detectFn(
+        &(FFGpuDriverCondition) {
+            .type = FF_GPU_DRIVER_CONDITION_TYPE_LUID |
+                (ids->VendorID != -1u ? FF_GPU_DRIVER_CONDITION_TYPE_DEVICE_ID : 0) |
+                (address->BusNumber != -1u ? FF_GPU_DRIVER_CONDITION_TYPE_BUS_ID : 0),
+            .pciDeviceId = {
+                .deviceId = ids->DeviceID,
+                .vendorId = ids->VendorID,
+                .subSystemId = subsystemId,
+                .revId = ids->RevisionID,
+            },
+            .pciBusId = {
+                .domain = 0,
+                .bus = address->BusNumber,
+                .device = address->DeviceNumber,
+                .func = address->FunctionNumber,
+            },
+            .luid = luid,
+        },
+        (FFGpuDriverResult) {
+            .index = &gpu->index,
+            .temp = options->temp ? &gpu->temperature : nullptr,
+            .memory = &gpu->dedicated,
+            .sharedMemory = &gpu->shared,
+            .memoryType = &gpu->memoryType,
+            .coreCount = (uint32_t*) &gpu->coreCount,
+            .coreUsage = &gpu->coreUsage,
+            .type = &gpu->type,
+            .frequency = &gpu->frequency,
+            .name = &gpu->name,
+            .psCurr = &gpu->psCurr,
+            .psMax = &gpu->psMax,
+        },
+        dllName);
+    FF_DEBUG("Driver-specific detection completed: %s", error ?: "Success");
+}
+
+static void setWddmVersion(FFGPUResult* gpu, D3DKMT_DRIVERVERSION version) {
+    ffStrbufSetF(&gpu->platformApi, "WDDM %u.%u", (uint32_t) version / 1000, ((uint32_t) version % 1000) / 100);
+}
+
+static void setDriverVersion(FFGPUResult* gpu, uint64_t version) {
+    ffStrbufSetF(&gpu->driver, "%u.%u.%u.%u", (uint32_t) (version >> 48), (uint32_t) (version >> 32 & 0xFFFF),
+        (uint32_t) (version >> 16 & 0xFFFF), (uint32_t) (version & 0xFFFF));
+}
+
+#if _WIN32
+static uint64_t adapterLuidValue(LUID luid) {
+    return ((uint64_t) luid.HighPart << 32) | luid.LowPart;
+}
+
+static void queryLegacyAdapter(IDXGIAdapter1* adapter, uint64_t luid, FFGPUResult* gpu, D3DKMT_ADAPTERADDRESS* address) {
+    // Windows 7 cannot open a KMT adapter by LUID. Use a GDI display name
+    // from DXGI, but verify the returned LUID before trusting the metadata.
+    for (UINT i = 0;; ++i) {
+        IDXGIOutput* output;
+        if (FAILED(IDXGIAdapter1_EnumOutputs(adapter, i, &output))) { break; }
+        DXGI_OUTPUT_DESC desc;
+        HRESULT hr = IDXGIOutput_GetDesc(output, &desc);
+        IDXGIOutput_Release(output);
+        if (FAILED(hr)) { continue; }
+
+        D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME open = {};
+        memcpy(open.DeviceName, desc.DeviceName, sizeof(open.DeviceName));
+        if (!NT_SUCCESS(D3DKMTOpenAdapterFromGdiDisplayName(&open))) { continue; }
+        bool match = adapterLuidValue(open.AdapterLuid) == luid;
+        if (match) {
+            D3DKMT_DRIVERVERSION version;
+            if (NT_SUCCESS(D3DKMTQueryAdapterInfo(&(D3DKMT_QUERYADAPTERINFO) {
+                    .hAdapter = open.hAdapter, .Type = KMTQAITYPE_DRIVERVERSION,
+                    .pPrivateDriverData = &version, .PrivateDriverDataSize = sizeof(version),
+                }))) {
+                setWddmVersion(gpu, version);
+            }
+
+            D3DKMT_ADAPTERADDRESS pci;
+            if (NT_SUCCESS(D3DKMTQueryAdapterInfo(&(D3DKMT_QUERYADAPTERINFO) {
+                    .hAdapter = open.hAdapter, .Type = KMTQAITYPE_ADAPTERADDRESS,
+                    .pPrivateDriverData = &pci, .PrivateDriverDataSize = sizeof(pci),
+                })) && pci.FunctionNumber != 0xFFFF) {
+                *address = pci;
+                gpu->deviceId = ffGPUPciAddr2Id(0, pci.BusNumber, pci.DeviceNumber, pci.FunctionNumber);
+            }
+        }
+        NTSTATUS closed = D3DKMTCloseAdapter(&(D3DKMT_CLOSEADAPTER) { .hAdapter = open.hAdapter });
+        if (!NT_SUCCESS(closed)) { FF_DEBUG("Failed to close legacy adapter: %s", ffDebugNtStatus(closed)); }
+        if (match) { break; }
+    }
+}
+
+static const char* detectGpusDxgi(const FFGPUOptions* options, FFlist* gpus) {
+    IDXGIFactory1* factory;
+    HRESULT hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void**) &factory);
+    if (FAILED(hr)) {
+        FF_DEBUG("CreateDXGIFactory1 failed: %s", ffDebugHResult(hr));
+        return "CreateDXGIFactory1() failed";
+    }
+
+    FF_LIST_AUTO_DESTROY seen = ffListCreate();
+    const char* error = nullptr;
+    for (UINT i = 0;; ++i) {
+        IDXGIAdapter1* adapter;
+        hr = IDXGIFactory1_EnumAdapters1(factory, i, &adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND) { break; }
+        if (FAILED(hr)) {
+            FF_DEBUG("EnumAdapters1 failed: %s", ffDebugHResult(hr));
+            error = "IDXGIFactory1::EnumAdapters1() failed";
+            break;
+        }
+
+        DXGI_ADAPTER_DESC1 desc;
+        hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
+        if (FAILED(hr) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) { goto release_adapter; }
+        uint64_t luid = adapterLuidValue(desc.AdapterLuid);
+        FF_LIST_FOR_EACH (uint64_t, previous, seen) {
+            if (*previous == luid) { goto release_adapter; }
+        }
+        *FF_LIST_ADD(uint64_t, seen) = luid;
+
+        FFGPUResult* gpu = addGpu(gpus);
+        ffStrbufSetWS(&gpu->name, desc.Description);
+        ffStrbufSetStatic(&gpu->vendor, ffGPUGetVendorString(desc.VendorId));
+        ffStrbufSetStatic(&gpu->platformApi, "DXGI");
+        gpu->deviceId = ffGPUGeneral2Id(luid);
+        gpu->dedicated.total = desc.DedicatedVideoMemory;
+        gpu->shared.total = desc.DedicatedSystemMemory + desc.SharedSystemMemory;
+
+        LARGE_INTEGER driverVersion;
+        if (SUCCEEDED(IDXGIAdapter1_CheckInterfaceSupport(adapter, &IID_IDXGIDevice, &driverVersion))) {
+            setDriverVersion(gpu, (uint64_t) driverVersion.QuadPart);
+        }
+
+        D3DKMT_ADAPTERADDRESS address = { .BusNumber = -1u };
+        queryLegacyAdapter(adapter, luid, gpu, &address);
+        D3DKMT_DEVICE_IDS ids = {
+            .VendorID = desc.VendorId ? desc.VendorId : -1u, .DeviceID = desc.DeviceId,
+            .SubSystemID = desc.SubSysId >> 16, .SubVendorID = desc.SubSysId & 0xFFFF, .RevisionID = desc.Revision,
+        };
+        if (gpu->vendor.length == 0 || options->driverSpecific) {
+            queryDeviceInfoCM(gpu, luid, &ids, options->driverSpecific);
+        }
+        detectDriverSpecific(options, gpu, luid, &ids, desc.SubSysId, &address);
+        // The Intel heuristic requires a real PCI address, not a LUID-based ID.
+        if (address.BusNumber != -1u || gpu->vendor.chars != FF_GPU_VENDOR_NAME_INTEL) {
+            ffGPUDetectTypeByVendorAndName(gpu);
+        }
+
+    release_adapter:
+        IDXGIAdapter1_Release(adapter);
+    }
+    IDXGIFactory1_Release(factory);
+    return error;
+}
+#endif
+
 const char*
 #if _WIN32
 ffDetectGPUImpl
@@ -296,28 +484,48 @@ ffGPUDetectWsl2
     }
 #endif
 
-#if FF_WIN81_COMPAT
-    D3DKMT_ENUMADAPTERS enumAdapters = {};
-    D3DKMT_ADAPTERINFO* const adapters = enumAdapters.Adapters;
-    NTSTATUS status = D3DKMTEnumAdapters(&enumAdapters);
-#else
     D3DKMT_ADAPTERINFO adapters[64];
-    D3DKMT_ENUMADAPTERS2 enumAdapters = {
-        .NumAdapters = ARRAY_SIZE(adapters),
-        .pAdapters = adapters,
-    };
-    NTSTATUS status = D3DKMTEnumAdapters2(&enumAdapters);
+    ULONG adapterCount = ARRAY_SIZE(adapters);
+    NTSTATUS status;
+#if _WIN32
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    typeof(&D3DKMTEnumAdapters2) enum2 = (typeof(enum2)) (void (*)(void)) GetProcAddress(gdi, "D3DKMTEnumAdapters2");
+    typeof(&D3DKMTEnumAdapters) enum1 = (typeof(enum1)) (void (*)(void)) GetProcAddress(gdi, "D3DKMTEnumAdapters");
+    if (enum2) {
+        D3DKMT_ENUMADAPTERS2 params = { .NumAdapters = adapterCount, .pAdapters = adapters };
+        status = enum2(&params);
+        adapterCount = params.NumAdapters;
+    } else if (enum1) {
+        D3DKMT_ENUMADAPTERS params = {};
+        status = enum1(&params);
+        adapterCount = params.NumAdapters;
+        if (NT_SUCCESS(status)) { memcpy(adapters, params.Adapters, adapterCount * sizeof(*adapters)); }
+    } else {
+        FF_DEBUG("Using DXGI 1.1 GPU enumeration (D3DKMTEnumAdapters unavailable)");
+        return detectGpusDxgi(options, gpus);
+    }
+#else
+    D3DKMT_ENUMADAPTERS2 params = { .NumAdapters = adapterCount, .pAdapters = adapters };
+    status = D3DKMTEnumAdapters2(&params);
+    adapterCount = params.NumAdapters;
 #endif
     if (!NT_SUCCESS(status)) {
         FF_DEBUG("D3DKMTEnumAdapters(2) failed: %s", ffDebugNtStatus(status));
         return "Failed to enumerate adapters with D3DKMTEnumAdapters2";
     }
 
-    FF_DEBUG("D3DKMTEnumAdapters(2) succeeded, adapter count: %" PRIu32, (uint32_t) enumAdapters.NumAdapters);
+    FF_DEBUG("D3DKMTEnumAdapters(2) succeeded, adapter count: %" PRIu32, (uint32_t) adapterCount);
 
-    for (uint32_t i = 0; i < enumAdapters.NumAdapters; i++) {
+    for (uint32_t i = 0; i < adapterCount; i++) {
         const D3DKMT_ADAPTERINFO* adapter = &adapters[i];
         FF_DEBUG("Processing adapter #%u", i);
+
+        for (uint32_t previous = 0; previous < i; ++previous) {
+            if (adapters[previous].AdapterLuid.HighPart == adapter->AdapterLuid.HighPart &&
+                adapters[previous].AdapterLuid.LowPart == adapter->AdapterLuid.LowPart) {
+                goto close_adapter;
+            }
+        }
 
         D3DKMT_ADAPTERTYPE adapterType;
         status = D3DKMTQueryAdapterInfo(&(D3DKMT_QUERYADAPTERINFO) {
@@ -337,25 +545,12 @@ ffGPUDetectWsl2
 
         uint64_t luid = ((uint64_t) adapter->AdapterLuid.HighPart << 32) | (uint64_t) adapter->AdapterLuid.LowPart;
 
-        FFGPUResult* gpu = FF_LIST_ADD(FFGPUResult, *gpus);
-        ffStrbufInit(&gpu->vendor);
-        ffStrbufInit(&gpu->name);
-        ffStrbufInit(&gpu->driver);
-        ffStrbufInit(&gpu->platformApi);
-        ffStrbufInit(&gpu->memoryType);
-        gpu->index = FF_GPU_INDEX_UNSET;
-        gpu->temperature = FF_GPU_TEMP_UNSET;
-        gpu->coreCount = FF_GPU_CORE_COUNT_UNSET;
-        gpu->coreUsage = FF_GPU_CORE_USAGE_UNSET;
-        gpu->dedicated.total = gpu->dedicated.used = gpu->shared.total = gpu->shared.used = FF_GPU_VMEM_SIZE_UNSET;
-        gpu->deviceId = 0;
-        gpu->frequency = FF_GPU_FREQUENCY_UNSET;
+        FFGPUResult* gpu = addGpu(gpus);
         gpu->type = adapterType.HybridIntegrated
             ? FF_GPU_TYPE_INTEGRATED
             : adapterType.HybridDiscrete
             ? FF_GPU_TYPE_DISCRETE
             : FF_GPU_TYPE_UNKNOWN;
-        gpu->pcieSpeed = FF_GPU_PCIE_SPEED_UNSET;
 
         D3DKMT_DRIVERVERSION wddmVersion;
         status = D3DKMTQueryAdapterInfo(&(D3DKMT_QUERYADAPTERINFO) {
@@ -365,7 +560,7 @@ ffGPUDetectWsl2
             .PrivateDriverDataSize = sizeof(wddmVersion),
         });
         if (NT_SUCCESS(status)) {
-            ffStrbufSetF(&gpu->platformApi, "WDDM %u.%u", (uint32_t) wddmVersion / 1000, ((uint32_t) wddmVersion % 1000) / 100);
+            setWddmVersion(gpu, wddmVersion);
             FF_DEBUG("Adapter #%u WDDM version: %u", i, (uint32_t) wddmVersion);
         } else {
             wddmVersion = KMT_DRIVERVERSION_WDDM_1_3; // Smallest supported WDDM version, used for fallback
@@ -421,12 +616,7 @@ ffGPUDetectWsl2
             .PrivateDriverDataSize = sizeof(umdDriverVersion),
         });
         if (NT_SUCCESS(status)) {
-            ffStrbufSetF(&gpu->driver,
-                "%u.%u.%u.%u",
-                (uint32_t) (umdDriverVersion.DriverVersion.QuadPart >> 48ul & 0xFFFF),
-                (uint32_t) (umdDriverVersion.DriverVersion.QuadPart >> 32ul & 0xFFFF),
-                (uint32_t) (umdDriverVersion.DriverVersion.QuadPart >> 16ul & 0xFFFF),
-                (uint32_t) (umdDriverVersion.DriverVersion.QuadPart >> 0ul & 0xFFFF));
+            setDriverVersion(gpu, (uint64_t) umdDriverVersion.DriverVersion.QuadPart);
             FF_DEBUG("Adapter #%u UMD driver version: %08" PRIX64, i, (uint64_t) umdDriverVersion.DriverVersion.QuadPart);
         } else {
             FF_DEBUG("KMTQAITYPE_UMD_DRIVER_VERSION query failed for adapter #%u: %s", i, ffDebugNtStatus(status));
@@ -438,49 +628,8 @@ ffGPUDetectWsl2
         }
 
         if (!isIndirectDisplayDevice) {
-            typeof(&ffDetectNvidiaGpuInfo) detectFn;
-            const char* dllName;
-            if (options->driverSpecific && getDriverSpecificDetectionFn(gpu->vendor.chars, &detectFn, &dllName)) {
-                FF_DEBUG("Calling driver-specific detection function for vendor: %s, DLL: %s", gpu->vendor.chars, dllName);
-                [[maybe_unused]] const char* error = detectFn(
-                    &(FFGpuDriverCondition) {
-                        .type = FF_GPU_DRIVER_CONDITION_TYPE_LUID |
-                            (deviceIds.DeviceIds.VendorID != -1u ? FF_GPU_DRIVER_CONDITION_TYPE_DEVICE_ID : 0) |
-                            (adapterAddress.BusNumber != -1u ? FF_GPU_DRIVER_CONDITION_TYPE_BUS_ID : 0),
-                        .pciDeviceId = {
-                            .deviceId = deviceIds.DeviceIds.DeviceID,
-                            .vendorId = deviceIds.DeviceIds.VendorID,
-                            .subSystemId = deviceIds.DeviceIds.SubSystemID,
-                            .revId = deviceIds.DeviceIds.RevisionID,
-                        },
-                        .pciBusId = {
-                            .domain = 0,
-                            .bus = adapterAddress.BusNumber,
-                            .device = adapterAddress.DeviceNumber,
-                            .func = adapterAddress.FunctionNumber,
-                        },
-                        .luid = luid,
-                    },
-                    (FFGpuDriverResult) {
-                        .index = &gpu->index,
-                        .temp = options->temp ? &gpu->temperature : nullptr,
-                        .memory = options->driverSpecific ? &gpu->dedicated : nullptr,
-                        .sharedMemory = options->driverSpecific ? &gpu->shared : nullptr,
-                        .memoryType = options->driverSpecific ? &gpu->memoryType : nullptr,
-                        .coreCount = options->driverSpecific ? (uint32_t*) &gpu->coreCount : nullptr,
-                        .coreUsage = options->driverSpecific ? &gpu->coreUsage : nullptr,
-                        .type = &gpu->type,
-                        .frequency = options->driverSpecific ? &gpu->frequency : nullptr,
-                        .name = &gpu->name,
-                        .psCurr = options->driverSpecific ? &gpu->psCurr : nullptr,
-                        .psMax = options->driverSpecific ? &gpu->psMax : nullptr,
-                    },
-                    dllName);
-                FF_DEBUG("Driver-specific detection completed: %s", error ?: "Success");
-            } else if (options->driverSpecific) {
-                FF_DEBUG("No driver-specific detection function found for vendor: %s", gpu->vendor.chars);
-            }
-        };
+            detectDriverSpecific(options, gpu, luid, &deviceIds.DeviceIds, deviceIds.DeviceIds.SubSystemID, &adapterAddress);
+        }
 
         if (gpu->name.length == 0) {
             D3DKMT_ADAPTERREGISTRYINFO registryInfo;

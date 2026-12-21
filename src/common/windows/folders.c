@@ -159,8 +159,8 @@ static const struct {
 // invisible fallback is how a wrong value name went unnoticed here. So a failed batch is retried
 // one value at a time, and the extra queries are only paid when the batch has already failed.
 static void resolveUserShellFolders(void) {
-    FFArgBuffer buffers[ARRAY_SIZE(shellFolderEntries)] = {};
-    FFRegValueArg args[ARRAY_SIZE(shellFolderEntries)];
+    FFArgBuffer buffers[sizeof(shellFolderEntries) / sizeof(shellFolderEntries[0])] = {};
+    FFRegValueArg args[sizeof(shellFolderEntries) / sizeof(shellFolderEntries[0])];
     for (uint32_t i = 0; i < ARRAY_SIZE(shellFolderEntries); ++i) {
         args[i] = (FFRegValueArg) { .type = FF_ARG_TYPE_BUFFER, .value = &buffers[i], .name = shellFolderEntries[i].valueNameW };
     }

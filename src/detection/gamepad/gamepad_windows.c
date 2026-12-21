@@ -3,6 +3,7 @@
 #include "common/io.h"
 #include "common/mallocHelper.h"
 #include "common/time.h"
+#include "common/windows/overlapped.h"
 #include "common/windows/unicode.h"
 
 #include <windows.h>
@@ -96,7 +97,11 @@ static const char* detectKnownDeviceName(uint32_t vendorId, uint32_t productId) 
 // so the number of bytes a read returns says nothing about which report actually arrived. The report
 // id, the first byte of the buffer, is what identifies it.
 static bool readHidReport(HANDLE hHidFile, uint8_t* buffer, uint32_t length, DWORD timeoutMs, DWORD* nBytes) {
-    OVERLAPPED overlapped = {};
+    FF_AUTO_CLOSE_FD HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!event) {
+        return false;
+    }
+    OVERLAPPED overlapped = { .hEvent = event };
     DWORD read;
     if (!ReadFile(hHidFile, buffer, length, &read, &overlapped)) {
         // A synchronous failure -- the device was unplugged, the handle went stale, access was
@@ -106,14 +111,16 @@ static bool readHidReport(HANDLE hHidFile, uint8_t* buffer, uint32_t length, DWO
             return false;
         }
 
-        if (!GetOverlappedResultEx(hHidFile, &overlapped, &read, timeoutMs, TRUE)) {
+        if (!ffGetOverlappedResultEx(hHidFile, &overlapped, &read, timeoutMs, TRUE)) {
+            DWORD error = GetLastError();
             // A timeout leaves the read pending, and the driver writes into `buffer` and `overlapped` when
             // it eventually completes -- both of which are gone by then: the buffer belongs to the caller
             // and the OVERLAPPED sits on this frame. So the read is cancelled by its own OVERLAPPED rather
             // than by handle (CancelIo would take every other read on the same handle with it), and the
             // cancellation is waited for before returning.
             CancelIoEx(hHidFile, &overlapped);
-            GetOverlappedResultEx(hHidFile, &overlapped, &read, INFINITE, FALSE);
+            GetOverlappedResult(hHidFile, &overlapped, &read, TRUE);
+            SetLastError(error);
             return false;
         }
     }

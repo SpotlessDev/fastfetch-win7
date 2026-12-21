@@ -176,7 +176,7 @@ option(ENABLE_LIBZFS "Enable libzfs" ON)
 option(ENABLE_WCWIDTH "Detect wide-width characters with wcwidth when calculating logo and separator width. Disable for a smaller and slightly faster build, but logos containing CJK/emoji may be measured too narrow and render incorrectly. Such usecases are uncommon." ON)
 set(DEFAULT_STRUCTURE "Title:Separator:OS:Host:Kernel:Uptime:Packages:Shell:Display:DE:WM:WMTheme:Theme:Icons:Font:Cursor:Terminal:TerminalFont:CPU:GPU:Memory:Swap:Disk:LocalIp:Battery:PowerAdapter:Locale:Break:Colors" CACHE STRING "Default module structure for detection")
 if(WIN32 AND NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
-    option(ENABLE_WIN81_COMPAT "Enable legacy Windows compatibility (Windows 8.1 and later; Windows 7 unsupported)" ON)
+    option(ENABLE_WIN81_COMPAT "Enable legacy Windows compatibility (Windows 7 SP1 and later on x64)" ON)
 endif()
 if(APPLE)
     option(ENABLE_APPLE_MEMSIZE_USABLE "Use usable memory size as total memory size in Memory module, to match other systems" OFF)
@@ -303,7 +303,7 @@ if(WIN32)
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--tsaware -Wl,--build-id")
 
     if(ENABLE_WIN81_COMPAT)
-        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--subsystem,console,--major-os-version,6,--minor-os-version,3")
+        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--subsystem,console,--major-os-version,6,--minor-os-version,1")
     else()
         set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--subsystem,console,--major-os-version,10,--minor-os-version,0")
     endif()
@@ -2281,6 +2281,7 @@ elseif(APPLE)
 elseif(WIN32)
     target_link_libraries(libfastfetch
         PRIVATE "gdi32"
+        PRIVATE "dxgi"
         PRIVATE "iphlpapi"
         PRIVATE "ole32"
         PRIVATE "oleaut32"
@@ -2546,6 +2547,23 @@ set(CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES "")
 set_target_properties(fastfetch PROPERTIES LINKER_LANGUAGE C)
 
 if(WIN32)
+    # Some MinGW GCC builds append their own manifest in the endfile spec.
+    # Remove just that input for targets that embed our app manifest. Keep the
+    # toolchain's other startup/end files and leave other targets alone.
+    if(MINGW AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        execute_process(COMMAND "${CMAKE_C_COMPILER}" -dumpspecs OUTPUT_VARIABLE _ff_gcc_specs)
+        string(REGEX MATCH "\\*endfile:[\r\n]+([^\r\n]+)" _ff_endfile_match "${_ff_gcc_specs}")
+        set(_ff_endfile "${CMAKE_MATCH_1}")
+        string(REPLACE "%{!shared:%:if-exists(default-manifest.o%s)}" "" _ff_endfile_override "${_ff_endfile}")
+        if(NOT _ff_endfile STREQUAL _ff_endfile_override)
+            set(_ff_app_specs "${CMAKE_CURRENT_BINARY_DIR}/fastfetch-app.specs")
+            file(GENERATE OUTPUT "${_ff_app_specs}" CONTENT "*endfile:\n${_ff_endfile_override}\n")
+            target_link_options(fastfetch PRIVATE "-specs=${_ff_app_specs}")
+            set_property(TARGET fastfetch APPEND PROPERTY LINK_DEPENDS "${_ff_app_specs}")
+        endif()
+        unset(_ff_gcc_specs)
+    endif()
+
     # version.rc embeds manifest.xml (RT_MANIFEST) and logo.ico (ICON) as *resource
     # references*, not as #includes, so the resource compiler never reports them and
     # CMake would keep a stale .res when only the manifest or the icon changes. Both
@@ -2591,6 +2609,10 @@ if (BUILD_FLASHFETCH)
     set_target_properties(flashfetch PROPERTIES LINKER_LANGUAGE C)
 
     if(WIN32)
+        if(DEFINED _ff_app_specs)
+            target_link_options(flashfetch PRIVATE "-specs=${_ff_app_specs}")
+            set_property(TARGET flashfetch APPEND PROPERTY LINK_DEPENDS "${_ff_app_specs}")
+        endif()
         target_sources(flashfetch
             PRIVATE src/common/windows/version.rc
             PRIVATE src/3rdparty/pawnio/pawnio.rc
@@ -2636,6 +2658,8 @@ if (BUILD_TESTS)
         target_link_libraries(fastfetch-test-glob
             PRIVATE libfastfetch
         )
+        add_executable(fastfetch-test-overlapped tests/overlapped_windows.c)
+        target_include_directories(fastfetch-test-overlapped PRIVATE src)
     endif()
 
     if (LINUX)
@@ -2781,6 +2805,7 @@ if (BUILD_TESTS)
     add_test(NAME test-logo COMMAND fastfetch-test-logo)
     if (WIN32)
         add_test(NAME test-glob COMMAND fastfetch-test-glob)
+        add_test(NAME test-overlapped COMMAND fastfetch-test-overlapped)
     endif()
     if (LINUX)
         add_test(NAME test-pacman COMMAND fastfetch-test-pacman)
